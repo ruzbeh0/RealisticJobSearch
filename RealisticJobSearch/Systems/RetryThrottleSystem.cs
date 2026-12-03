@@ -1,12 +1,12 @@
-// ===============================
-// RetryThrottleSystem.cs
-// ===============================
 #nullable enable
 using Game;
 using Game.Agents;
+using Game.Common;
 using Game.Pathfind;
 using Game.Simulation;
 using Unity.Burst;
+using Unity.Burst.Intrinsics;
+using Unity.Collections;
 using Unity.Entities;
 using Unity.Mathematics;
 
@@ -14,21 +14,20 @@ namespace RealisticJobSearch.Systems
 {
     public sealed partial class RetryThrottleSystem : GameSystemBase
     {
-        EntityQuery _paramsQ;
-        EntityQuery _seekersQ;
-        EndFrameBarrier _endBarrier;
+        private EntityQuery _paramsQ;
+        private EntityQuery _seekersQ;
 
         protected override void OnCreate()
         {
             base.OnCreate();
             _paramsQ = GetEntityQuery(ComponentType.ReadOnly<SpatialSamplerParams>());
-            _seekersQ = GetEntityQuery(ComponentType.ReadOnly<RefusedLongCommute>(), ComponentType.ReadOnly<JobSeeker>());
-            _endBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
+            _seekersQ = GetEntityQuery(ComponentType.ReadOnly<RefusedLongCommute>(),
+                ComponentType.ReadOnly<JobSeeker>(), ComponentType.Exclude<Deleted>());
 
             if (_paramsQ.IsEmptyIgnoreFilter)
             {
-                var e = EntityManager.CreateEntity(typeof(SpatialSamplerParams));
-                EntityManager.SetComponentData(e, new SpatialSamplerParams
+                var entity = EntityManager.CreateEntity(typeof(SpatialSamplerParams));
+                EntityManager.SetComponentData(entity, new SpatialSamplerParams
                 {
                     CellSizeMeters = 192f,
                     RadiusKm = 6f,
@@ -41,45 +40,96 @@ namespace RealisticJobSearch.Systems
                     RetryCooldownHours = 2f
                 });
             }
+            RequireForUpdate(_seekersQ);
         }
 
         protected override void OnUpdate()
         {
-            if (_seekersQ.IsEmptyIgnoreFilter) return;
-
-            var sim = World.GetExistingSystemManaged<SimulationSystem>();
-            uint frame = sim.frameIndex;
-
-            var s = EntityManager.GetComponentData<SpatialSamplerParams>(_paramsQ.GetSingletonEntity());
-            const uint framesPerHour = 1024; // match vanilla sim scale
-            uint cooldown = (uint)math.max(1, s.RetryCooldownHours * framesPerHour);
-
-            var ecb = _endBarrier.CreateCommandBuffer().AsParallelWriter();
-
-            var job = new ThrottleJob
+            if (Mod.m_Setting == null)
             {
-                Frame = frame,
-                Cooldown = cooldown,
-                MaxDailyRetries = s.MaxDailyRetries,
-                Ecb = ecb
-            };
+                ReleaseAllHolds();
+                return;
+            }
+            uint frame = World.GetExistingSystemManaged<SimulationSystem>().frameIndex;
+            var parameters = EntityManager.GetComponentData<SpatialSamplerParams>(_paramsQ.GetSingletonEntity());
+            uint cooldown = (uint)math.max(1f, parameters.RetryCooldownHours * (TimeSystem.kTicksPerDay / 24f));
 
-            Dependency = job.ScheduleParallel(_seekersQ, Dependency);
+            using (var commands = new EntityCommandBuffer(Allocator.TempJob))
+            {
+                var job = new ThrottleJob
+                {
+                    Entities = GetEntityTypeHandle(),
+                    Refusals = GetComponentTypeHandle<RefusedLongCommute>(true),
+                    Paths = GetComponentLookup<PathInformation>(true),
+                    Frame = frame,
+                    Cooldown = cooldown,
+                    MaxDailyRetries = parameters.MaxDailyRetries,
+                    Ecb = commands.AsParallelWriter()
+                };
+                Dependency = job.ScheduleParallel(_seekersQ, Dependency);
+                Dependency.Complete();
+                commands.Playback(EntityManager);
+            }
+        }
+
+        public void ReleaseAllHolds()
+        {
+            Dependency.Complete();
+            using (var seekers = _seekersQ.ToEntityArray(Allocator.Temp))
+            {
+                foreach (Entity seeker in seekers)
+                {
+                    var refusal = EntityManager.GetComponentData<RefusedLongCommute>(seeker);
+                    if (refusal.WaitingForRetry && EntityManager.HasComponent<PathInformation>(seeker))
+                        EntityManager.RemoveComponent<PathInformation>(seeker);
+                    EntityManager.RemoveComponent<RefusedLongCommute>(seeker);
+                }
+            }
         }
 
         [BurstCompile]
-        private partial struct ThrottleJob : IJobEntity
+        private struct ThrottleJob : IJobChunk
         {
+            [ReadOnly] public EntityTypeHandle Entities;
+            [ReadOnly] public ComponentTypeHandle<RefusedLongCommute> Refusals;
+            [ReadOnly] public ComponentLookup<PathInformation> Paths;
             public uint Frame;
             public uint Cooldown;
             public int MaxDailyRetries;
             public EntityCommandBuffer.ParallelWriter Ecb;
 
-            public void Execute([ChunkIndexInQuery] int ciq, Entity e, in RefusedLongCommute rc)
+            public void Execute(in ArchetypeChunk chunk, int unfilteredChunkIndex, bool useEnabledMask, in v128 chunkEnabledMask)
             {
-                if (rc.Count >= MaxDailyRetries) return;
-                if (Frame - rc.LastRefusalFrame < Cooldown) return;
-                Ecb.RemoveComponent<RefusedLongCommute>(ciq, e);
+                var entities = chunk.GetNativeArray(Entities);
+                var refusals = chunk.GetNativeArray(ref Refusals);
+                for (int i = 0; i < entities.Length; i++)
+                {
+                    var refusal = refusals[i];
+                    if (!refusal.WaitingForRetry)
+                        continue;
+
+                    Entity seeker = entities[i];
+                    if (MaxDailyRetries > 0 && Frame - refusal.LastRefusalFrame < Cooldown)
+                    {
+                        // Keep our hold through save/load (vanilla clears Pending)
+                        // or another system removing the old path information.
+                        var path = Paths.HasComponent(seeker) ? Paths[seeker] : default;
+                        if (!Paths.HasComponent(seeker) || (path.m_State & PathFlags.Pending) == 0)
+                        {
+                            path.m_State |= PathFlags.Pending;
+                            if (Paths.HasComponent(seeker)) Ecb.SetComponent(unfilteredChunkIndex, seeker, path);
+                            else Ecb.AddComponent(unfilteredChunkIndex, seeker, path);
+                        }
+                        continue;
+                    }
+
+                    // Release once. Vanilla FindJob will build the replacement
+                    // request with its current routing and priority parameters.
+                    if (Paths.HasComponent(seeker))
+                        Ecb.RemoveComponent<PathInformation>(unfilteredChunkIndex, seeker);
+                    refusal.WaitingForRetry = false;
+                    Ecb.SetComponent(unfilteredChunkIndex, seeker, refusal);
+                }
             }
         }
     }

@@ -1,0 +1,14 @@
+<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <ImplicitUsings>enable</ImplicitUsings>
+    <Nullable>disable</Nullable>
+  </PropertyGroup>
+  <ItemGroup>
+    <Compile Include="../../RealisticJobSearch/Components.cs" Link="Production/Components.cs" />
+    <Compile Include="../../RealisticJobSearch/Systems/GravityAcceptanceGateSystem.cs" Link="Production/GravityAcceptanceGateSystem.cs" />
+    <Compile Include="../../RealisticJobSearch/Systems/RetryThrottleSystem.cs" Link="Production/RetryThrottleSystem.cs" />
+    <Compile Include="../../RealisticJobSearch/Patches/Patch_CompleteSetup_FilterJobSeekerTargets.cs" Link="Production/Patch_CompleteSetup_FilterJobSeekerTargets.cs" />
+  </ItemGroup>
+</Project>

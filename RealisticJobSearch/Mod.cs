@@ -35,7 +35,7 @@ namespace RealisticJobSearch
             updateSystem.UpdateBefore<GravityAcceptanceGateSystem,
                                      Game.Simulation.FindJobSystem>(SystemUpdatePhase.GameSimulation);
             updateSystem.UpdateBefore<RetryThrottleSystem,
-                                     Game.Simulation.FindJobSystem>(SystemUpdatePhase.GameSimulation);
+                                     GravityAcceptanceGateSystem>(SystemUpdatePhase.GameSimulation);
             if (m_Setting.debug)
             {
                 log.Info($"Debug CSV output enabled");
@@ -62,6 +62,9 @@ namespace RealisticJobSearch
         public void OnDispose()
         {
             log.Info(nameof(OnDispose));
+            var world = Unity.Entities.World.DefaultGameObjectInjectionWorld;
+            if (world != null && world.IsCreated)
+                world.GetExistingSystemManaged<RetryThrottleSystem>()?.ReleaseAllHolds();
             if (m_Setting != null)
             {
                 m_Setting.UnregisterInOptionsUI();

@@ -19,29 +19,18 @@ namespace RealisticJobSearch.Systems
     /// </summary>
     public sealed partial class GravityAcceptanceGateSystem : GameSystemBase
     {
-        private EndFrameBarrier m_EndBarrier;
         private EntityQuery m_ParamsQ;
+        private EntityQuery m_RetryParamsQ;
         private EntityQuery m_ResultsQ;
 
         protected override void OnCreate()
         {
             base.OnCreate();
 
-            m_EndBarrier = World.GetOrCreateSystemManaged<EndFrameBarrier>();
-
             // Singleton params (created by Mod bootstrap or defaulted here)
             m_ParamsQ = GetEntityQuery(ComponentType.ReadOnly<GravityAcceptParams>());
-            if (m_ParamsQ.IsEmptyIgnoreFilter)
-            {
-                EntityManager.CreateEntity(typeof(GravityAcceptParams));
-                EntityManager.SetComponentData(m_ParamsQ.GetSingletonEntity(), new GravityAcceptParams
-                {
-                    AlphaJobs = Mod.m_Setting.alpha_jobs,
-                    BetaMinute = Mod.m_Setting.beta_minute,
-                    MinAccept = Mod.m_Setting.min_accept,
-                    MaxAccept = Mod.m_Setting.max_accept
-                });
-            }
+            RefreshSettings();
+            m_RetryParamsQ = GetEntityQuery(ComponentType.ReadOnly<SpatialSamplerParams>());
 
             // Finished path results for job seekers (same shape as vanilla StartWorkingJob’s query).
             m_ResultsQ = GetEntityQuery(
@@ -55,22 +44,53 @@ namespace RealisticJobSearch.Systems
 
         protected override void OnUpdate()
         {
+            if (Mod.m_Setting == null)
+                return;
+            RefreshSettings();
+            if (m_ParamsQ.IsEmptyIgnoreFilter)
+                return;
             var p = EntityManager.GetComponentData<GravityAcceptParams>(m_ParamsQ.GetSingletonEntity());
             uint frame = World.GetExistingSystemManaged<SimulationSystem>().frameIndex;
+            int maxRetries = m_RetryParamsQ.IsEmptyIgnoreFilter ? 1 :
+                EntityManager.GetComponentData<SpatialSamplerParams>(m_RetryParamsQ.GetSingletonEntity()).MaxDailyRetries;
 
-            var job = new GateJob
+            using (var commands = new EntityCommandBuffer(Allocator.TempJob))
             {
-                m_EntityType = GetEntityTypeHandle(),
-                m_PathInfoType = GetComponentTypeHandle<PathInformation>(true),
-                m_FreeWorkplaces = GetComponentLookup<FreeWorkplaces>(true),
-                m_Refusals = GetComponentLookup<RefusedLongCommute>(false),
-                m_Params = p,
-                m_SimulationFrame = frame,
-                m_ECB = m_EndBarrier.CreateCommandBuffer().AsParallelWriter()
-            };
+                var job = new GateJob
+                {
+                    m_EntityType = GetEntityTypeHandle(),
+                    m_PathInfoType = GetComponentTypeHandle<PathInformation>(true),
+                    m_FreeWorkplaces = GetComponentLookup<FreeWorkplaces>(true),
+                    m_Refusals = GetComponentLookup<RefusedLongCommute>(true),
+                    m_Params = p,
+                    m_SimulationFrame = frame,
+                    m_MaxRetries = maxRetries,
+                    m_ECB = commands.AsParallelWriter()
+                };
 
-            Dependency = job.ScheduleParallel(m_ResultsQ, Dependency);
-            m_EndBarrier.AddJobHandleForProducer(Dependency);
+                Dependency = job.ScheduleParallel(m_ResultsQ, Dependency);
+                // FindJob builds its result query after this system returns. Playback
+                // must happen here, not at the next frame's EndFrameBarrier.
+                Dependency.Complete();
+                commands.Playback(EntityManager);
+            }
+        }
+
+        public void RefreshSettings()
+        {
+            var settings = Mod.m_Setting;
+            if (settings == null)
+                return;
+            if (m_ParamsQ.IsEmptyIgnoreFilter)
+                EntityManager.CreateEntity(typeof(GravityAcceptParams));
+            float minimum = math.clamp(settings.min_accept, 0f, 1f);
+            EntityManager.SetComponentData(m_ParamsQ.GetSingletonEntity(), new GravityAcceptParams
+            {
+                AlphaJobs = settings.alpha_jobs,
+                BetaMinute = settings.beta_minute,
+                MinAccept = minimum,
+                MaxAccept = math.clamp(settings.max_accept, minimum, 1f)
+            });
         }
 
         [BurstCompile]
@@ -82,10 +102,11 @@ namespace RealisticJobSearch.Systems
             // Lookups (read-only for data checks)
             [ReadOnly] public ComponentLookup<FreeWorkplaces> m_FreeWorkplaces;
             // Lookup for presence check of the marker we update; writes go via ECB.
-            public ComponentLookup<RefusedLongCommute> m_Refusals;
+            [ReadOnly] public ComponentLookup<RefusedLongCommute> m_Refusals;
 
             public GravityAcceptParams m_Params;
             public uint m_SimulationFrame;
+            public int m_MaxRetries;
 
             public EntityCommandBuffer.ParallelWriter m_ECB;
 
@@ -97,13 +118,35 @@ namespace RealisticJobSearch.Systems
                 for (int i = 0; i < ents.Length; i++)
                 {
                     var info = infos[i];
+                    Entity seeker = ents[i];
+                    bool hasRefusal = m_Refusals.HasComponent(seeker);
+                    var refusal = hasRefusal ? m_Refusals[seeker] : default;
+
+                    if (refusal.WaitingForRetry)
+                    {
+                        // Vanilla clears Pending on deserialization. Reinstate our
+                        // saved hold until RetryThrottle releases it.
+                        if ((info.m_State & PathFlags.Pending) == 0)
+                        {
+                            info.m_State |= PathFlags.Pending;
+                            m_ECB.SetComponent(unfilteredChunkIndex, seeker, info);
+                        }
+                        continue;
+                    }
 
                     // still pending? leave it for later
                     if ((info.m_State & PathFlags.Pending) != 0)
                         continue;
 
-                    Entity seeker = ents[i];
                     Entity dest = info.m_Destination;
+                    if (dest == Entity.Null || (info.m_State & (PathFlags.Failed | PathFlags.Obsolete)) != 0)
+                        continue;
+
+                    bool sameDay = refusal.LastRefusalFrame / TimeSystem.kTicksPerDay ==
+                                   m_SimulationFrame / TimeSystem.kTicksPerDay;
+                    int refusalsToday = hasRefusal && sameDay ? refusal.Count : 0;
+                    if (m_MaxRetries <= 0 || refusalsToday >= m_MaxRetries)
+                        continue;
 
                     // crude "mass" term: available workplaces at the destination (>=1)
                     int jobs = 1;
@@ -115,25 +158,26 @@ namespace RealisticJobSearch.Systems
                     float accept = mass * math.exp(-m_Params.BetaMinute * minutes);
                     accept = math.clamp(accept, m_Params.MinAccept, m_Params.MaxAccept);
 
-                    // Reject below lower bound: strip PathInformation so vanilla won’t start working yet.
+                    // Preserve the existing acceptance threshold. A held result is
+                    // neither consumed as employment nor immediately re-enqueued.
                     if (accept <= m_Params.MinAccept + 1e-4f)
                     {
-                        m_ECB.RemoveComponent<PathInformation>(unfilteredChunkIndex, seeker);
+                        info.m_State |= PathFlags.Pending;
+                        m_ECB.SetComponent(unfilteredChunkIndex, seeker, info);
 
-                        if (m_Refusals.HasComponent(seeker))
+                        var rc = new RefusedLongCommute
                         {
-                            var rc = m_Refusals[seeker];
-                            rc.Count += 1;
-                            rc.LastRefusalFrame = m_SimulationFrame;
+                            Count = refusalsToday + 1,
+                            LastRefusalFrame = m_SimulationFrame,
+                            WaitingForRetry = true
+                        };
+                        if (hasRefusal)
+                        {
                             m_ECB.SetComponent(unfilteredChunkIndex, seeker, rc);
                         }
                         else
                         {
-                            m_ECB.AddComponent(unfilteredChunkIndex, seeker, new RefusedLongCommute
-                            {
-                                Count = 1,
-                                LastRefusalFrame = m_SimulationFrame
-                            });
+                            m_ECB.AddComponent(unfilteredChunkIndex, seeker, rc);
                         }
                     }
                     // else accepted — do nothing; FindJobSystem.StartWorkingJob will handle it

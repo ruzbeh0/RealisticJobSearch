@@ -15,11 +15,6 @@ namespace RealisticJobSearch.Patches
     [HarmonyPatch(typeof(PathfindSetupSystem), "CompleteSetup")]
     public static class Patch_CompleteSetup_FilterJobSeekerTargets
     {
-        // Tune these via your params singleton if you want:
-        static readonly float AlphaJobs = Mod.m_Setting.alpha_jobs;
-        static readonly float BetaMinute = Mod.m_Setting.beta_minute;
-        static readonly float WTotal = Mod.m_Setting.weight_total_jobs;  // your current test
-        static readonly float WFree = Mod.m_Setting.weight_free_jobs;
         static readonly int TopK = 12;      // cap list size for performance
         static readonly float MinKeepP = 0.05f;  // soft floor (~8%)
 
@@ -48,6 +43,14 @@ namespace RealisticJobSearch.Patches
 
         static void Prefix(PathfindSetupSystem __instance)
         {
+            var settings = Mod.m_Setting;
+            if (settings == null) return;
+            // One consistent snapshot per setup batch, refreshed on every call.
+            float alphaJobs = settings.alpha_jobs;
+            float betaMinute = settings.beta_minute;
+            float weightTotal = settings.weight_total_jobs;
+            float weightFree = settings.weight_free_jobs;
+
             // Ensure the jobs that filled m_SetupList buffers are finished, just like the original will do.
             ref var setupDeps = ref _setupDepsRef(__instance);
             setupDeps.Complete();
@@ -110,9 +113,9 @@ namespace RealisticJobSearch.Patches
                     // Mass blend (use real components if present)
                     float total = GetTotalWorkplaces(wpRO, targetEnt);
                     float free = GetFreeWorkplaces(freeRO, targetEnt);
-                    float mass = math.max(1f, WTotal * total + WFree * free);
+                    float mass = math.max(1f, weightTotal * total + weightFree * free);
 
-                    float U = AlphaJobs * math.log(1f + mass) - BetaMinute * minutes;
+                    float U = alphaJobs * math.log(1f + mass) - betaMinute * minutes;
 
                     scored.Add((pt, U));
                 }
@@ -163,7 +166,7 @@ namespace RealisticJobSearch.Patches
                 for (int s = 0; s < scored.Count && writeCountSoft < maxKeep; s++)
                 {
                     if (s == chosen) continue;
-                    Add(ref dst.m_Buffer, scored[s].t);
+                    SetAt(ref dst.m_Buffer, writeCountSoft, scored[s].t);
                     writeCountSoft++;
                 }
 
@@ -189,15 +192,6 @@ namespace RealisticJobSearch.Patches
         [MethodImpl(MethodImplOptions.AggressiveInlining)]
         static void SetAt(ref Unity.Collections.LowLevel.Unsafe.UnsafeList<PathTarget> list, int idx, in PathTarget val)
         {
-            if (idx >= list.Length) list.Length = idx + 1;
-            list.ElementAt(idx) = val;
-        }
-
-        [MethodImpl(MethodImplOptions.AggressiveInlining)]
-        static void Add(ref Unity.Collections.LowLevel.Unsafe.UnsafeList<PathTarget> list, in PathTarget val)
-        {
-            int idx = list.Length;
-            list.Length = idx + 1;
             list.ElementAt(idx) = val;
         }
     }

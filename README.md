@@ -31,8 +31,8 @@ Both are configurable to tune how strict or relaxed the selection is.
 ## Mod metadata
 
 - **Mod ID:** 123500
-- **Current version:** 0.2.2
-- **Game version target:** 1.6.*
+- **Current version:** 0.3
+- **Game version target:** 1.7.*
 - **Forum:** [Realistic JobSearch thread](https://forum.paradoxplaza.com/forum/threads/realistic-jobsearch-mod.1865546/)
 - **GitHub:** [github.com/ruzbeh0/RealisticJobSearch](https://github.com/ruzbeh0/RealisticJobSearch)
 - **Discord:** [Channel link](https://discord.com/channels/1024242828114673724/1433644564136333484)

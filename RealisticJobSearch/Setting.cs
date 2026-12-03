@@ -33,6 +33,14 @@ namespace RealisticJobSearch
             debug = false;
         }
 
+        public override void Apply()
+        {
+            base.Apply();
+            var world = Unity.Entities.World.DefaultGameObjectInjectionWorld;
+            if (world != null && world.IsCreated)
+                world.GetExistingSystemManaged<Systems.GravityAcceptanceGateSystem>()?.RefreshSettings();
+        }
+
         [SettingsUISection(SettingsSection, SettingsGroup)]
         public bool debug { get; set; }
 

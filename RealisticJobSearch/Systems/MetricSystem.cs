@@ -35,10 +35,19 @@ namespace RealisticJobSearch
 
         string _csvPath = Path.Combine(Mod.outputPath, "RealisticJobSearch_metrics.csv");
         bool _wroteHeader;
+        private EntityQuery _uncountedPaths;
+        private EntityQuery _finishedPaths;
 
         protected override void OnCreate()
         {
             base.OnCreate();
+            _uncountedPaths = GetEntityQuery(
+                ComponentType.ReadOnly<Game.Agents.JobSeeker>(),
+                ComponentType.ReadOnly<Game.Pathfind.PathInformation>(),
+                ComponentType.Exclude<RealisticJobSearch.CountedThisPath>());
+            _finishedPaths = GetEntityQuery(
+                ComponentType.ReadOnly<RealisticJobSearch.CountedThisPath>(),
+                ComponentType.Exclude<Game.Pathfind.PathInformation>());
             // Make sure file has a header
             TryWriteHeader();
         }
@@ -59,13 +68,8 @@ namespace RealisticJobSearch
             var curLookup = GetComponentLookup<CurrentBuilding>(true);
 
             // JobSeekers that still have a PathInformation (not filtered yet for completion)
-            var q = EntityManager.CreateEntityQuery(
-                ComponentType.ReadOnly<Game.Agents.JobSeeker>(),
-                ComponentType.ReadOnly<Game.Pathfind.PathInformation>(),
-                ComponentType.Exclude<RealisticJobSearch.CountedThisPath>());
-
-            var ents = q.ToEntityArray(Allocator.Temp);
-            var infos = q.ToComponentDataArray<Game.Pathfind.PathInformation>(Allocator.Temp);
+            using var ents = _uncountedPaths.ToEntityArray(Allocator.Temp);
+            using var infos = _uncountedPaths.ToComponentDataArray<Game.Pathfind.PathInformation>(Allocator.Temp);
 
             //Mod.log.Info($"[RJS Metrics] Frame {frame}: Found {ents.Length} seekers w/ PathInformation (accepted so far {_acceptedCount})");
 
@@ -110,16 +114,10 @@ namespace RealisticJobSearch
                 EntityManager.AddComponent<RealisticJobSearch.CountedThisPath>(e);
             }
 
-            ents.Dispose(); infos.Dispose();
-
             // Clean up CountedThisPath when the path is gone (e.g., next frame after hire)
-            var q2 = EntityManager.CreateEntityQuery(
-                ComponentType.ReadOnly<RealisticJobSearch.CountedThisPath>(),
-                ComponentType.Exclude<Game.Pathfind.PathInformation>());
-            var done = q2.ToEntityArray(Allocator.Temp);
+            using var done = _finishedPaths.ToEntityArray(Allocator.Temp);
             for (int k = 0; k < done.Length; k++)
                 EntityManager.RemoveComponent<RealisticJobSearch.CountedThisPath>(done[k]);
-            done.Dispose();
 
             // Append a row periodically (your method already handles "no data yet")
             TryAppendRow(frame);

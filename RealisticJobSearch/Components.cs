@@ -2,6 +2,7 @@
 // File: RJS.Components.cs
 // ============================================================
 #nullable enable
+using Colossal.Serialization.Entities;
 using Unity.Entities;
 
 namespace RealisticJobSearch
@@ -23,10 +24,25 @@ namespace RealisticJobSearch
     }
 
     /// <summary>Counts refusal attempts so we can broaden search but cap retries.</summary>
-    public struct RefusedLongCommute : IComponentData
+    public struct RefusedLongCommute : IComponentData, ISerializable
     {
         public int Count;
         public uint LastRefusalFrame;
+        public bool WaitingForRetry;
+
+        public void Serialize<TWriter>(TWriter writer) where TWriter : IWriter
+        {
+            writer.Write(Count);
+            writer.Write(LastRefusalFrame);
+            writer.Write(WaitingForRetry);
+        }
+
+        public void Deserialize<TReader>(TReader reader) where TReader : IReader
+        {
+            reader.Read(out Count);
+            reader.Read(out LastRefusalFrame);
+            reader.Read(out WaitingForRetry);
+        }
     }
 
     /// <summary>Sampler knobs (Singleton). Tune via your in-game UI or a config file.</summary>
